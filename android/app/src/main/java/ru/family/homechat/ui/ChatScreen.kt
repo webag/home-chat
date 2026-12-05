@@ -105,6 +105,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
+import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.CancellationException
@@ -150,7 +151,9 @@ fun ChatScreen(
     var renaming by remember { mutableStateOf(false) }
     if (renaming && peerMember != null) RenameDialog(peerMember, onDismiss = { renaming = false })
 
-    val history = remember(chatId, me) { me?.let { vm.messageHistory(chatId, it) } }
+    val history = me?.let { uid ->
+        viewModel<ChatHistoryViewModel>(key = "history/$chatId/$uid").get(vm, chatId, uid)
+    }
     val historyState = history?.state?.collectAsStateWithLifecycle()?.value
     val messages = historyState?.messages.orEmpty()
     LaunchedEffect(history) { history?.listen() }
@@ -235,11 +238,12 @@ fun ChatScreen(
     }
 
     // Keep the newest message in view; load older ones when scrolled to the top.
-    var previousLatestId by remember(chatId, me) { mutableStateOf<String?>(null) }
+    var previousLatestId by rememberSaveable(chatId, me) { mutableStateOf<String?>(null) }
     LaunchedEffect(latestId) {
         val previous = previousLatestId
         previousLatestId = latestId
-        if (latestId != null && (previous == null || listState.layoutInfo.visibleItemsInfo.any { it.key == previous })) {
+        if (latestId != null && previous != null && latestId != previous &&
+            listState.layoutInfo.visibleItemsInfo.any { it.key == previous }) {
             listState.animateScrollToItem(0)
         }
     }

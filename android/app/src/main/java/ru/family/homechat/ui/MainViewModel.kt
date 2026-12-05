@@ -32,6 +32,14 @@ import ru.family.homechat.data.directChatId
 /** Content received via "Share" from another app, waiting for the user to pick a chat. */
 data class Shared(val text: String, val uris: List<Uri>, val mime: String?)
 
+/** Keeps the loaded pages while the chat's navigation entry is covered by the gallery. */
+class ChatHistoryViewModel : ViewModel() {
+    private var history: MessageHistory? = null
+
+    fun get(vm: MainViewModel, chatId: String, uid: String): MessageHistory =
+        history ?: vm.messageHistory(chatId, uid).also { history = it }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel : ViewModel() {
     private var messageCacheOwner = Repo.uid

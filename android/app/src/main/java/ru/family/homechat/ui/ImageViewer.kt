@@ -26,6 +26,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -46,8 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import coil.request.CachePolicy
-import coil.request.ImageRequest
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import ru.family.homechat.data.FileRef
 import ru.family.homechat.data.Message
@@ -71,6 +71,7 @@ fun ImageViewer(chatId: String, messageId: String, initialPhotos: List<Message>,
             HorizontalPager(
                 state = pager,
                 modifier = Modifier.fillMaxSize(),
+                beyondViewportPageCount = 1,
                 key = { photos[it].id },
             ) { page ->
                 val photo = photos[page]
@@ -117,16 +118,16 @@ fun ImageViewer(chatId: String, messageId: String, initialPhotos: List<Message>,
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ZoomablePhoto(file: FileRef, url: String, onOriginalAvailable: (Boolean) -> Unit) {
-    val context = LocalContext.current
-    // Saving and sharing fetch the original from the server, so check that it still exists.
-    val original = remember(context, url) {
-        ImageRequest.Builder(context).data(url)
-            .memoryCachePolicy(CachePolicy.DISABLED)
-            .diskCachePolicy(CachePolicy.DISABLED)
-            .build()
-    }
     var loading by remember { mutableStateOf(true) }
     var unavailable by remember { mutableStateOf(false) }
+    var showProgress by remember { mutableStateOf(false) }
+    LaunchedEffect(loading, unavailable) {
+        showProgress = false
+        if (loading && !unavailable) {
+            delay(250)
+            showProgress = true
+        }
+    }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     val transform = rememberTransformableState { zoom, pan, _ ->
@@ -138,7 +139,7 @@ private fun ZoomablePhoto(file: FileRef, url: String, onOriginalAvailable: (Bool
             UnavailablePhoto(file.thumbUrl)
         } else {
             AsyncImage(
-                model = original, contentDescription = null, contentScale = ContentScale.Fit,
+                model = url, contentDescription = null, contentScale = ContentScale.Fit,
                 onSuccess = {
                     loading = false
                     onOriginalAvailable(true)
@@ -157,7 +158,7 @@ private fun ZoomablePhoto(file: FileRef, url: String, onOriginalAvailable: (Bool
                     .transformable(state = transform, canPan = { scale > 1f })
                     .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y),
             )
-            if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
+            if (loading && showProgress) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
     }
 }
