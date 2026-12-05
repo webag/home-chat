@@ -7,6 +7,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import ru.family.homechat.data.Outbox
 import ru.family.homechat.data.ServerConfig
 import ru.family.homechat.push.Notifications
 
@@ -14,6 +15,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        Outbox.initialize(this)
         Notifications.createChannel(this)
         CoroutineScope(Dispatchers.IO).launch { ServerConfig.refresh() }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {

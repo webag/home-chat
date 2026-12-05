@@ -28,8 +28,9 @@ object Api {
         .readTimeout(5, TimeUnit.MINUTES)
         .build()
 
-    private suspend fun bearer(): String {
+    private suspend fun bearer(expectedUid: String? = null): String {
         val user = Repo.auth.currentUser ?: throw ApiException(401, "not signed in")
+        if (expectedUid != null && user.uid != expectedUid) throw ApiException(401, "account changed")
         return "Bearer " + user.getIdToken(false).await().token
     }
 
@@ -47,12 +48,21 @@ object Api {
     }
 
     /** Uploads a file and returns its server path (used in [FileRef.path]). */
-    suspend fun upload(file: File, name: String, mime: String, onProgress: (Float) -> Unit = {}): String =
+    suspend fun upload(
+        file: File,
+        name: String,
+        mime: String,
+        expectedUid: String? = null,
+        photoThumbnail: Boolean = false,
+        onProgress: (Float) -> Unit = {},
+    ): String =
         withContext(Dispatchers.IO) {
             val body = ProgressBody(file, mime.toMediaTypeOrNull(), onProgress)
+            val nameQuery = URLEncoder.encode(name, "UTF-8")
+            val thumbnailQuery = if (photoThumbnail) "&photo_thumbnail=true" else ""
             val req = Request.Builder()
-                .url("${ServerConfig.url}/upload?name=" + URLEncoder.encode(name, "UTF-8"))
-                .header("Authorization", bearer())
+                .url("${ServerConfig.url}/upload?name=$nameQuery$thumbnailQuery")
+                .header("Authorization", bearer(expectedUid))
                 .post(body)
                 .build()
             http.newCall(req).execute().use { r ->

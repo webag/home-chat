@@ -25,6 +25,10 @@ MIN_DISK_FREE_BYTES = 500 * 1024 * 1024
 # Avatars live apart from attachments so the quota cleanup never deletes them.
 AVATARS_DIR = FILES_DIR / "avatars"
 MAX_AVATAR_BYTES = 2 * 1024 * 1024
+PHOTO_THUMBNAILS_DIR = FILES_DIR / "photo-thumbnails"
+MAX_PHOTO_THUMBNAIL_BYTES = 256 * 1024
+MAX_PHOTO_THUMBNAILS_BYTES = 128 * 1024 * 1024
+MAX_PHOTO_THUMBNAILS = 8192
 
 FILES_DIR.mkdir(parents=True, exist_ok=True)
 firebase_admin.initialize_app(credentials.Certificate(os.environ.get("SA_PATH", "/app/service-account.json")))
@@ -77,7 +81,7 @@ def enforce_quota():
         entries = []
         total = 0
         for d in FILES_DIR.iterdir():
-            if not d.is_dir() or d == AVATARS_DIR:
+            if not d.is_dir() or d in (AVATARS_DIR, PHOTO_THUMBNAILS_DIR):
                 continue
             size = sum(f.stat().st_size for f in d.iterdir() if f.is_file())
             entries.append((d.stat().st_mtime, size, d))
@@ -93,11 +97,55 @@ def enforce_quota():
             total -= size
 
 
+def store_photo_thumbnail(data: bytearray) -> dict:
+    if len(data) < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise HTTPException(415, "photo thumbnail must be webp")
+    fname = secrets.token_urlsafe(16) + ".webp"
+    path = PHOTO_THUMBNAILS_DIR / fname
+    with quota_lock:
+        PHOTO_THUMBNAILS_DIR.mkdir(exist_ok=True)
+        entries = []
+        total = len(data)
+        for existing in PHOTO_THUMBNAILS_DIR.iterdir():
+            if existing.is_file():
+                stat = existing.stat()
+                entries.append((stat.st_mtime_ns, stat.st_size, existing))
+                total += stat.st_size
+        count = len(entries) + 1
+        if total > MAX_PHOTO_THUMBNAILS_BYTES or count > MAX_PHOTO_THUMBNAILS:
+            entries.sort()
+            for _, size, existing in entries:
+                existing.unlink()
+                total -= size
+                count -= 1
+                if total <= MAX_PHOTO_THUMBNAILS_BYTES and count <= MAX_PHOTO_THUMBNAILS:
+                    break
+        try:
+            path.write_bytes(data)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+    return {"path": f"{PHOTO_THUMBNAILS_DIR.name}/{fname}", "name": fname, "size": len(data)}
+
+
 @app.post("/upload")
-async def upload(request: Request, name: str, authorization: str | None = Header(None)):
+async def upload(
+    request: Request,
+    name: str,
+    authorization: str | None = Header(None),
+    photo_thumbnail: bool = False,
+):
     await run_in_threadpool(require_member, authorization)
     if shutil.disk_usage(FILES_DIR).free < MIN_DISK_FREE_BYTES:
         raise HTTPException(507, "server disk is full")
+
+    if photo_thumbnail:
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_PHOTO_THUMBNAIL_BYTES:
+                raise HTTPException(413, "photo thumbnail too large")
+            data.extend(chunk)
+        return await run_in_threadpool(store_photo_thumbnail, data)
 
     file_id = secrets.token_urlsafe(16)
     fname = safe_name(name)

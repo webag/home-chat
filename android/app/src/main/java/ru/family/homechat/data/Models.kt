@@ -60,21 +60,26 @@ data class Message(
     val file: FileRef?,
     val createdAt: Date?,
     val pending: Boolean,
+    val timestamp: Timestamp? = createdAt?.let(::Timestamp),
 ) {
     companion object {
-        fun from(d: DocumentSnapshot) = Message(
-            id = d.id,
-            senderId = d.getString("senderId") ?: "",
-            text = d.getString("text") ?: "",
-            type = d.getString("type") ?: "text",
-            file = FileRef.from(d.get("file") as? Map<*, *>),
-            createdAt = d.getTimestamp("createdAt", ServerTimestampBehavior.ESTIMATE)?.toDate(),
-            pending = d.metadata.hasPendingWrites(),
-        )
+        fun from(d: DocumentSnapshot): Message {
+            val timestamp = d.getTimestamp("createdAt", ServerTimestampBehavior.ESTIMATE)
+            return Message(
+                id = d.id,
+                senderId = d.getString("senderId") ?: "",
+                text = d.getString("text") ?: "",
+                type = d.getString("type") ?: "text",
+                file = FileRef.from(d.get("file") as? Map<*, *>),
+                createdAt = timestamp?.toDate(),
+                pending = d.metadata.hasPendingWrites(),
+                timestamp = timestamp,
+            )
+        }
     }
 }
 
-data class LastMessage(val senderId: String, val text: String, val at: Date?)
+data class LastMessage(val senderId: String, val text: String, val at: Date?, val timestamp: Timestamp?)
 
 data class Chat(
     val id: String,
@@ -95,7 +100,8 @@ data class Chat(
                 title = d.getString("title"),
                 members = (d.get("members") as? List<String>).orEmpty(),
                 last = lm?.let {
-                    LastMessage(it["senderId"] as? String ?: "", it["text"] as? String ?: "", (it["at"] as? Timestamp)?.toDate())
+                    val timestamp = it["at"] as? Timestamp
+                    LastMessage(it["senderId"] as? String ?: "", it["text"] as? String ?: "", timestamp?.toDate(), timestamp)
                 },
                 readBy = rb.mapNotNull { (k, v) -> (v as? Timestamp)?.let { k to it.toDate() } }.toMap(),
             )

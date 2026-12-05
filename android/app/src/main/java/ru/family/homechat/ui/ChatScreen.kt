@@ -44,7 +44,9 @@ import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
@@ -74,7 +76,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,9 +88,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
@@ -105,12 +106,17 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.currentStateAsState
 import coil.compose.AsyncImage
+import com.google.firebase.Timestamp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ru.family.homechat.App
+import ru.family.homechat.R
 import ru.family.homechat.data.Attachment
 import ru.family.homechat.data.Chat
+import ru.family.homechat.data.DeleteMessageWorker
 import ru.family.homechat.data.FAMILY_CHAT
 import ru.family.homechat.data.MAX_FILE_BYTES
 import ru.family.homechat.data.Media
@@ -119,11 +125,15 @@ import ru.family.homechat.data.Message
 import ru.family.homechat.data.Outbox
 import ru.family.homechat.data.Outgoing
 import ru.family.homechat.data.Repo
+import ru.family.homechat.push.MarkReadWorker
 import ru.family.homechat.push.Notifications
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(vm: MainViewModel, chatId: String, takeShared: Boolean, onBack: () -> Unit, onOpenImage: (String) -> Unit) {
+fun ChatScreen(
+    vm: MainViewModel, chatId: String, takeShared: Boolean, onBack: () -> Unit,
+    onOpenImage: (String, List<Message>) -> Unit,
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val me by vm.me.collectAsStateWithLifecycle()
@@ -140,10 +150,14 @@ fun ChatScreen(vm: MainViewModel, chatId: String, takeShared: Boolean, onBack: (
     var renaming by remember { mutableStateOf(false) }
     if (renaming && peerMember != null) RenameDialog(peerMember, onDismiss = { renaming = false })
 
-    var limit by remember { mutableLongStateOf(100) }
-    var messages by remember { mutableStateOf<List<Message>>(emptyList()) }
-    LaunchedEffect(chatId, limit) { Repo.messages(chatId, limit).collect { messages = it } }
-    val pendingUploads = outbox.filter { it.chatId == chatId }
+    val history = remember(chatId, me) { me?.let { vm.messageHistory(chatId, it) } }
+    val historyState = history?.state?.collectAsStateWithLifecycle()?.value
+    val messages = historyState?.messages.orEmpty()
+    LaunchedEffect(history) { history?.listen() }
+    val displayedIds = remember(messages) { messages.mapTo(mutableSetOf(), Message::id) }
+    val pendingUploads = outbox.filter {
+        it.ownerUid == me && it.chatId == chatId && (it.error != null || it.id !in displayedIds)
+    }
 
     var text by rememberSaveable { mutableStateOf("") }
     val attachments = remember { mutableStateListOf<Attachment>() }
@@ -165,38 +179,80 @@ fun ChatScreen(vm: MainViewModel, chatId: String, takeShared: Boolean, onBack: (
         }
     }
 
-    // Track which chat is on screen (to suppress its pushes) and mark it read while visible.
+    // The open chat only suppresses pushes when its newest message is actually in view.
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val visible = lifecycle.isAtLeast(Lifecycle.State.RESUMED)
+    val latestId = messages.firstOrNull()?.id
+    val latestVisible by remember(listState, latestId) {
+        derivedStateOf { latestId != null && listState.layoutInfo.visibleItemsInfo.any { it.key == latestId } }
+    }
+    val readTarget by remember(listState, messages, me) {
+        derivedStateOf {
+            val visibleIds = listState.layoutInfo.visibleItemsInfo.mapTo(mutableSetOf()) { it.key }
+            messages.firstOrNull { it.id in visibleIds && it.senderId != me && !it.pending }?.timestamp
+        }
+    }
     // Opening a chat removes the manual "unread" mark (once, so marking it from the menu here sticks).
     LaunchedEffect(chatId) {
         if (chatId in vm.markedUnread.value) Repo.setMarkedUnread(chatId, false)
     }
-    DisposableEffect(chatId) {
-        App.openChatId = chatId
-        onDispose { if (App.openChatId == chatId) App.openChatId = null }
+    DisposableEffect(chatId, visible, latestVisible) {
+        val suppressPush = visible && latestVisible
+        if (suppressPush) App.openChatId = chatId
+        onDispose { if (suppressPush && App.openChatId == chatId) App.openChatId = null }
     }
-    LaunchedEffect(visible, messages.firstOrNull()?.id, chat?.readBy?.get(me)) {
-        if (!visible) return@LaunchedEffect
-        Notifications.clear(ctx, chatId)
-        val top = messages.firstOrNull() ?: return@LaunchedEffect
-        if (chat == null || top.senderId == me) return@LaunchedEffect
-        val read = chat.readBy[me]
-        if (read == null || top.createdAt?.after(read) == true) Repo.markRead(chatId)
+    val snapshotReceived = historyState?.snapshotReceived == true
+    val serverHistory = historyState?.snapshotFromCache == false
+    val lastPreview = chat?.last
+    val latestMessage = messages.firstOrNull()
+    LaunchedEffect(visible, serverHistory, lastPreview, latestMessage) {
+        val preview = lastPreview ?: return@LaunchedEffect
+        val previewAt = preview.timestamp ?: return@LaunchedEffect
+        if (!visible || !serverHistory || latestMessage?.pending == true) return@LaunchedEffect
+        if (latestMessage?.timestamp?.let { it >= previewAt } == true) return@LaunchedEffect
+        try {
+            Repo.repairMissingPreview(chatId, preview)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A failed background repair should not interrupt the open chat.
+        }
+    }
+    LaunchedEffect(visible, snapshotReceived, latestVisible, latestId) {
+        if (visible && snapshotReceived && latestVisible) Notifications.clear(ctx, chatId)
+    }
+    var queuedReadThrough by remember(chatId, me) { mutableStateOf<Timestamp?>(null) }
+    val lastRead = chat?.readBy?.get(me)
+    LaunchedEffect(visible, snapshotReceived, readTarget, lastRead, chat?.id, me) {
+        val recipient = me ?: return@LaunchedEffect
+        val at = readTarget ?: return@LaunchedEffect
+        if (!visible || !snapshotReceived || chat == null) return@LaunchedEffect
+        if (lastRead != null && !at.toDate().after(lastRead)) return@LaunchedEffect
+        if (queuedReadThrough?.let { it >= at } == true) return@LaunchedEffect
+        delay(200)
+        MarkReadWorker.enqueueVisibleRead(ctx, chatId, recipient, at)
+        queuedReadThrough = at
     }
 
     // Keep the newest message in view; load older ones when scrolled to the top.
-    LaunchedEffect(messages.firstOrNull()?.id) {
-        if (listState.firstVisibleItemIndex <= 2) listState.animateScrollToItem(0)
+    var previousLatestId by remember(chatId, me) { mutableStateOf<String?>(null) }
+    LaunchedEffect(latestId) {
+        val previous = previousLatestId
+        previousLatestId = latestId
+        if (latestId != null && (previous == null || listState.layoutInfo.visibleItemsInfo.any { it.key == previous })) {
+            listState.animateScrollToItem(0)
+        }
     }
     val nearTop by remember {
         derivedStateOf {
             val info = listState.layoutInfo
-            (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= info.totalItemsCount - 5
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
+            lastVisible.index >= info.totalItemsCount - 5
         }
     }
-    LaunchedEffect(nearTop, messages.size) {
-        if (nearTop && messages.size >= limit) limit += 100
+    val canLoadOlder = historyState?.canLoadOlder == true
+    LaunchedEffect(nearTop, canLoadOlder, messages.lastOrNull()?.id) {
+        if (nearTop && canLoadOlder) history?.loadOlder()
     }
 
     val pickMedia = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { addAttachments(it) }
@@ -281,8 +337,21 @@ fun ChatScreen(vm: MainViewModel, chatId: String, takeShared: Boolean, onBack: (
                         avatarSlot = withAvatar,
                         avatar = if (withAvatar && last) vm.member(m.senderId) else null,
                         readByOthers = mine && isReadByOthers(chat, me, m),
-                        onOpenImage = onOpenImage,
-                        onDelete = { Repo.delete(chatId, m.id) },
+                        onOpenImage = { onOpenImage(m.id, messages.asReversed().filter { it.type == "image" && it.file != null }) },
+                        onDelete = {
+                            scope.launch {
+                                val sender = me ?: return@launch
+                                try {
+                                    val queued = DeleteMessageWorker.request(ctx, chatId, m.id, sender)
+                                    history?.forget(m.id)
+                                    if (queued) FileActions.toast(ctx, "Удаление в очереди")
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    FileActions.toast(ctx, "Не удалось удалить сообщение. Попробуй ещё раз.")
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -356,7 +425,7 @@ private fun bubbleShape(mine: Boolean, first: Boolean, last: Boolean, inset: Dp 
 private fun Bubble(
     m: Message, mine: Boolean, first: Boolean, last: Boolean,
     sender: Member?, avatarSlot: Boolean, avatar: Member?, readByOthers: Boolean,
-    onOpenImage: (String) -> Unit, onDelete: () -> Unit,
+    onOpenImage: () -> Unit, onDelete: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -387,7 +456,7 @@ private fun Bubble(
                         onClick = {
                             when {
                                 f == null -> {}
-                                m.type == "image" -> onOpenImage(f.url)
+                                m.type == "image" -> onOpenImage()
                                 m.type == "video" -> FileActions.openVideo(ctx, f)
                                 else -> FileActions.download(ctx, f)
                             }
@@ -406,12 +475,27 @@ private fun Bubble(
                     )
                     val overlayMeta = media && m.text.isBlank()
                     when {
-                        f != null && m.type == "image" -> Box {
+                        f != null && m.type == "image" -> Box(
+                            Modifier.width(260.dp).aspectRatio(ratio(f.width, f.height)).clip(inner)
+                                .background(MaterialTheme.colorScheme.surfaceDim),
+                        ) {
+                            val url = f.url
+                            var unavailable by remember(url) { mutableStateOf(false) }
                             AsyncImage(
-                                model = f.url, contentDescription = null, contentScale = ContentScale.Crop,
-                                placeholder = ColorPainter(MaterialTheme.colorScheme.surfaceDim),
-                                error = ColorPainter(MaterialTheme.colorScheme.surfaceDim),
-                                modifier = Modifier.width(260.dp).aspectRatio(ratio(f.width, f.height)).clip(inner),
+                                model = url, contentDescription = null, contentScale = ContentScale.Crop,
+                                modifier = Modifier.matchParentSize(),
+                                onLoading = { unavailable = false },
+                                onSuccess = { unavailable = false },
+                                onError = { unavailable = true },
+                            )
+                            if (unavailable) f.thumbUrl?.let { thumbUrl ->
+                                AsyncImage(thumbUrl, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+                            }
+                            if (unavailable) Icon(
+                                Icons.Outlined.BrokenImage,
+                                contentDescription = stringResource(R.string.photo_unavailable),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.align(Alignment.Center).size(32.dp),
                             )
                             if (overlayMeta) MediaMeta(m, mine, readByOthers, Modifier.align(Alignment.BottomEnd))
                         }
@@ -542,15 +626,29 @@ private fun OutgoingRow(o: Outgoing) {
         ) {
             Text(o.name, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Color.White)
             Spacer(Modifier.size(8.dp))
-            if (o.error == null) {
-                LinearProgressIndicator(
+            when {
+                o.error != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(o.error, color = Color.White, style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f, fill = false))
+                    if (o.canRetry && o.textOnlyRetry) {
+                        TextButton(onClick = { Outbox.retry(o.id) }) { Text("Отправить текст", color = Color.White) }
+                    } else if (o.canRetry) {
+                        IconButton(onClick = { Outbox.retry(o.id) }) {
+                            Icon(Icons.Filled.Refresh, "Повторить отправку", tint = Color.White)
+                        }
+                    }
+                    IconButton(onClick = { Outbox.dismiss(o.id) }) {
+                        Icon(Icons.Filled.Close, "Убрать", tint = Color.White)
+                    }
+                }
+                o.uploading -> LinearProgressIndicator(
                     progress = { o.progress }, modifier = Modifier.width(200.dp).clip(CircleShape),
                     color = Color.White, trackColor = Color.White.copy(alpha = 0.3f), drawStopIndicator = {},
                 )
-            } else Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(o.error, color = Color.White, style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(1f, fill = false))
-                IconButton(onClick = { Outbox.dismiss(o.id) }) { Icon(Icons.Filled.Close, "Убрать", tint = Color.White) }
+                else -> Text(
+                    if (o.preparing) "Подготовка…" else "В очереди на отправку",
+                    color = Color.White, style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
     }

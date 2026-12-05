@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Семья</string>
+    <string name="mark_as_read">Прочитано</string>
+    <string name="photo_unavailable">Фото недоступно</string>
 </resources>

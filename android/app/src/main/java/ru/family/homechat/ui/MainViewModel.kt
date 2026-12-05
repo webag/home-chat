@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -20,6 +21,8 @@ import ru.family.homechat.data.Chat
 import ru.family.homechat.data.ChatEntry
 import ru.family.homechat.data.FAMILY_CHAT
 import ru.family.homechat.data.Member
+import ru.family.homechat.data.Message
+import ru.family.homechat.data.MessageHistory
 import ru.family.homechat.data.NicknameCache
 import ru.family.homechat.data.Release
 import ru.family.homechat.data.Repo
@@ -31,11 +34,19 @@ data class Shared(val text: String, val uris: List<Uri>, val mime: String?)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class MainViewModel : ViewModel() {
+    private var messageCacheOwner = Repo.uid
+    private val messageCache = mutableMapOf<String, List<Message>>()
+
     val me: StateFlow<String?> = callbackFlow {
         val l = FirebaseAuth.AuthStateListener { trySend(it.currentUser?.uid) }
         Repo.auth.addAuthStateListener(l)
         awaitClose { Repo.auth.removeAuthStateListener(l) }
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, Repo.uid)
+    }.onEach { uid ->
+        if (uid != messageCacheOwner) {
+            messageCache.clear()
+            messageCacheOwner = uid
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, messageCacheOwner)
 
     /** The viewer's own names for other members (uid -> name). */
     val nicknames: StateFlow<Map<String, String>> =
@@ -92,6 +103,16 @@ class MainViewModel : ViewModel() {
     suspend fun checkUpdate(): Release? = Updater.check().also { update.value = it }
 
     fun member(uid: String) = members.value.firstOrNull { it.uid == uid }
+
+    fun messageHistory(chatId: String, uid: String): MessageHistory = MessageHistory(
+        chatId = chatId,
+        uid = uid,
+        cache = if (isMessageCacheOwner(uid)) messageCache[chatId].orEmpty() else emptyList(),
+        chatExists = chats.map { list -> list.any { it.id == chatId } },
+        saveCache = { messages -> if (isMessageCacheOwner(uid)) messageCache[chatId] = messages },
+    )
+
+    private fun isMessageCacheOwner(uid: String) = uid == messageCacheOwner && uid == Repo.uid
 
     fun markUnread(chatId: String) = Repo.setMarkedUnread(chatId, true)
 

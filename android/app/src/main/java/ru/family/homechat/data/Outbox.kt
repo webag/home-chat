@@ -1,206 +1,392 @@
 package ru.family.homechat.data
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
-import android.media.MediaMetadataRetriever
-import android.net.Uri
-import android.os.Build
-import android.provider.OpenableColumns
-import androidx.exifinterface.media.ExifInterface
+import android.util.AtomicFile
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ListenableWorker.Result
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.await
+import androidx.work.workDataOf
+import com.google.firebase.firestore.FirebaseFirestoreException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import ru.family.homechat.push.NotifyWorker
 import java.io.File
+import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
-const val MAX_FILE_BYTES = 50L * 1024 * 1024
+data class Outgoing(
+    val id: String,
+    val chatId: String,
+    val ownerUid: String,
+    val name: String,
+    val progress: Float = 0f,
+    val error: String? = null,
+    val uploading: Boolean = false,
+    val canRetry: Boolean = false,
+    val preparing: Boolean = false,
+    val textOnlyRetry: Boolean = false,
+    internal val batchId: String? = null,
+    internal val position: Int = 0,
+)
 
-/** Something picked or shared, not yet sent. */
-data class Attachment(val uri: Uri, val name: String, val mime: String, val size: Long) {
-    val isImage get() = mime.startsWith("image/")
-    val isVideo get() = mime.startsWith("video/")
-}
-
-/** An attachment currently being uploaded (shown at the bottom of the chat). */
-data class Outgoing(val id: String, val chatId: String, val name: String, val progress: Float = 0f, val error: String? = null)
-
-/**
- * Uploads run in an app-wide scope so they finish even if the user leaves the chat screen.
- */
 object Outbox {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val items = MutableStateFlow<List<Outgoing>>(emptyList())
+    private val visible = MutableStateFlow<List<Outgoing>>(emptyList())
+    private val actions = Mutex()
+    private val unstagedText = ConcurrentHashMap<String, Entry>()
+    val items = visible.asStateFlow()
+
+    private lateinit var app: Context
+    private val root by lazy { File(app.noBackupFilesDir, "outbox") }
+    private val restored by lazy {
+        scope.async {
+            root.listFiles().orEmpty().filter(File::isDirectory).mapNotNull { dir ->
+                read(dir.name) ?: run { dir.deleteRecursively(); null }
+            }.sortedBy { it.created }.forEach { show(it) }
+        }
+    }
+
+    @Synchronized
+    fun initialize(ctx: Context) {
+        if (::app.isInitialized) return
+        app = ctx.applicationContext
+        Repo.auth.addAuthStateListener { auth ->
+            val ownerUid = auth.currentUser?.uid ?: return@addAuthStateListener
+            scope.launch {
+                restored.await()
+                items.value.filter { it.ownerUid == ownerUid && it.error == null }.forEach { row ->
+                    val entry = read(row.id)?.takeIf { it.error == null } ?: return@forEach
+                    try {
+                        enqueue(entry)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        fail(entry, "Не удалось поставить сообщение в очередь")
+                    }
+                }
+            }
+        }
+    }
 
     fun send(ctx: Context, chatId: String, peer: String?, text: String, attachments: List<Attachment>) {
-        val trimmed = text.trim()
-        if (attachments.isEmpty()) {
-            if (trimmed.isNotEmpty()) Repo.send(chatId, peer, "text", trimmed, null)
-            return
-        }
-        val app = ctx.applicationContext
-        val jobs = attachments.map { Outgoing(UUID.randomUUID().toString(), chatId, it.name) }
-        items.update { it + jobs }
+        val ownerUid = Repo.auth.currentUser?.uid ?: return
+        val caption = text.trim()
+        if (caption.isEmpty() && attachments.isEmpty()) return
+        initialize(ctx)
         scope.launch {
-            attachments.zip(jobs).forEachIndexed { i, (att, job) ->
-                val caption = if (i == 0) trimmed else ""
+            restored.await()
+            val files = if (attachments.isEmpty()) listOf(null) else attachments
+            val batchId = if (files.size > 1) UUID.randomUUID().toString() else null
+            val entries = files.mapIndexed { index, attachment ->
+                val message = if (index == 0) caption else ""
+                Entry(UUID.randomUUID().toString(), ownerUid, chatId, peer, message, attachment?.name ?: message,
+                    batchId = batchId, position = index)
+            }
+            entries.forEach { show(it, preparing = true) }
+            entries.zip(files).forEach { (entry, attachment) ->
                 try {
-                    upload(app, chatId, peer, caption, att, job.id)
-                    items.update { list -> list.filterNot { it.id == job.id } }
+                    val dir = directory(entry.id)
+                    if (!dir.mkdirs()) throw IOException("Cannot create the outgoing directory")
+                    val prepared = attachment?.let { Media.prepare(app, it, dir) }
+                    val staged = if (prepared == null) entry else entry.copy(
+                        name = prepared.name,
+                        mime = prepared.mime,
+                        type = prepared.type,
+                        size = prepared.file.length(),
+                        width = prepared.width,
+                        height = prepared.height,
+                        payload = prepared.file.name,
+                        thumbnail = prepared.thumb?.name,
+                    )
+                    save(staged)
+                    show(staged)
+                    enqueue(staged)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    val msg = when {
-                        e is TooLargeException -> "Файл больше 50 МБ"
-                        e is ApiException && e.code == 413 -> "Файл больше 50 МБ"
-                        e is ApiException && e.code == 507 -> "На сервере закончилось место"
-                        else -> "Не отправлено: проверьте интернет"
+                    val staged = read(entry.id)
+                    if (staged == null) {
+                        directory(entry.id).deleteRecursively()
+                        if (entry.text.isNotEmpty()) unstagedText[entry.id] = entry
+                        show(entry.copy(error = if (e is TooLargeException) "Файл больше 50 МБ" else
+                            "Не удалось сохранить сообщение"), canRetry = entry.text.isNotEmpty(),
+                            textOnlyRetry = attachment != null && entry.text.isNotEmpty())
+                    } else {
+                        fail(staged, "Не удалось поставить сообщение в очередь")
                     }
-                    items.update { list -> list.map { if (it.id == job.id) it.copy(error = msg) else it } }
                 }
             }
         }
     }
 
-    fun dismiss(id: String) = items.update { list -> list.filterNot { it.id == id } }
-
-    private suspend fun upload(ctx: Context, chatId: String, peer: String?, caption: String, att: Attachment, jobId: String) {
-        val p = Media.prepare(ctx, att)
-        try {
-            val thumbPath = p.thumb?.let { Api.upload(it, "thumb.webp", "image/webp") }
-            val path = Api.upload(p.file, p.name, p.mime) { f ->
-                items.update { list -> list.map { if (it.id == jobId) it.copy(progress = f) else it } }
+    fun retry(id: String) {
+        val ownerUid = Repo.auth.currentUser?.uid ?: return
+        scope.launch {
+            actions.withLock {
+                val staged = read(id)
+                val entry = (staged ?: unstagedText[id])
+                    ?.takeIf { it.ownerUid == ownerUid && (staged == null || it.error != null && it.retryable) }
+                    ?: return@withLock
+                val queued = if (staged == null) {
+                    // Recover the text even when the attachment could not be staged.
+                    entry.copy(name = entry.text, batchId = null, position = 0)
+                } else entry.copy(error = null, failedAttempts = 0)
+                try {
+                    if (staged == null && !directory(id).mkdirs()) throw IOException("Cannot create outgoing directory")
+                    save(queued)
+                    unstagedText.remove(id)
+                    show(queued)
+                    enqueue(queued, ExistingWorkPolicy.REPLACE)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (unstagedText.containsKey(id)) {
+                        directory(id).deleteRecursively()
+                        show(entry.copy(error = "Не удалось сохранить сообщение"),
+                            textOnlyRetry = items.value.any { it.id == id && it.textOnlyRetry })
+                    } else {
+                        fail(queued, "Не удалось поставить сообщение в очередь")
+                    }
+                }
             }
-            val ref = FileRef(path, p.name, p.file.length(), p.mime, p.width, p.height, thumbPath)
-            Repo.send(chatId, peer, p.type, caption, ref)
-        } finally {
-            p.file.delete(); p.thumb?.delete()
         }
     }
+
+    fun dismiss(id: String) {
+        val ownerUid = Repo.auth.currentUser?.uid ?: return
+        scope.launch {
+            actions.withLock {
+                if (items.value.none { it.id == id && it.ownerUid == ownerUid && it.error != null }) return@withLock
+                val entry = read(id)
+                if (entry == null || entry.error != null) remove(id)
+            }
+        }
+    }
+
+    internal suspend fun deliver(id: String): Result {
+        restored.await()
+        var entry = read(id) ?: return Result.success()
+        if (entry.error != null) return Result.success()
+        val batch = entry.batchId
+        val position = entry.position
+        if (batch != null && position > 0) {
+            // A file whose predecessor has failed can send while that failure awaits manual retry.
+            val ready = withTimeoutOrNull(10_000) {
+                items.first { rows -> rows.none { it.batchId == batch && it.position < position && it.error == null } }
+            }
+            if (ready == null) return Result.retry()
+        }
+        if (Repo.auth.currentUser?.uid != entry.ownerUid) return Result.retry()
+        try {
+            if (entry.payload != null && entry.path == null) {
+                val source = File(directory(id), requireNotNull(entry.payload))
+                if (!source.isFile) return fail(entry, "Сохранённый файл недоступен", canRetry = false)
+                show(entry, uploading = true)
+                val path = Api.upload(source, entry.name, entry.mime, expectedUid = entry.ownerUid) { progress ->
+                    show(entry, uploading = true, progress = progress)
+                }
+                entry = entry.copy(path = path)
+                save(entry)
+            }
+            val thumbnail = entry.thumbnail
+            if (thumbnail != null && entry.thumbPath == null) {
+                val file = File(directory(id), thumbnail)
+                val thumbPath = try {
+                    Api.upload(file, "thumb.webp", "image/webp", expectedUid = entry.ownerUid,
+                        photoThumbnail = entry.type == "image")
+                } catch (e: IOException) {
+                    null
+                }
+                entry = entry.copy(thumbnail = null, thumbPath = thumbPath)
+                save(entry)
+            }
+            show(entry)
+            if (Repo.auth.currentUser?.uid != entry.ownerUid) return Result.retry()
+            if (!entry.committed) {
+                val ref = entry.path?.let {
+                    FileRef(it, entry.name, entry.size, entry.mime, entry.width, entry.height, entry.thumbPath)
+                }
+                Repo.send(entry.chatId, entry.peer, entry.type, entry.text, ref, entry.ownerUid, entry.id).await()
+                entry = entry.copy(committed = true)
+                save(entry)
+            }
+            NotifyWorker.enqueue(entry.chatId, entry.id, entry.ownerUid).await()
+            remove(id)
+            return Result.success()
+        } catch (e: CancellationException) {
+            show(entry)
+            throw e
+        } catch (e: Exception) {
+            show(entry)
+            if (entry.committed || Repo.auth.currentUser?.uid != entry.ownerUid) return Result.retry()
+            return when {
+                e is ApiException && e.code == 413 -> fail(entry, "Файл больше 50 МБ", canRetry = false)
+                e is ApiException && e.code == 507 -> fail(entry, "На сервере закончилось место")
+                e is FirebaseFirestoreException &&
+                    (e.code == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                        e.code == FirebaseFirestoreException.Code.UNAUTHENTICATED) ->
+                    fail(entry, "Не удалось отправить сообщение")
+                entry.failedAttempts < 2 -> {
+                    runCatching { save(entry.copy(failedAttempts = entry.failedAttempts + 1)) }
+                    Result.retry()
+                }
+                else -> fail(entry, "Не удалось отправить. Проверь интернет.")
+            }
+        }
+    }
+
+    private suspend fun enqueue(entry: Entry, policy: ExistingWorkPolicy = ExistingWorkPolicy.KEEP) {
+        val request = OneTimeWorkRequestBuilder<OutgoingWorker>()
+            .setInputData(workDataOf("id" to entry.id))
+            .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED))
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(app).enqueueUniqueWork("outbox-${entry.id}", policy, request).await()
+    }
+
+    private fun fail(entry: Entry, error: String, canRetry: Boolean = true): Result {
+        val failed = entry.copy(error = error, retryable = canRetry)
+        if (runCatching { save(failed) }.isFailure) return Result.retry()
+        show(failed)
+        return Result.failure()
+    }
+
+    private fun show(entry: Entry, uploading: Boolean = false, progress: Float = 0f, canRetry: Boolean = entry.retryable,
+                     preparing: Boolean = false, textOnlyRetry: Boolean = false) {
+        val row = Outgoing(entry.id, entry.chatId, entry.ownerUid, entry.name, progress, entry.error, uploading,
+            entry.error != null && canRetry, preparing, textOnlyRetry, entry.batchId, entry.position)
+        visible.update { rows ->
+            if (rows.any { it.id == row.id }) rows.map { if (it.id == row.id) row else it } else rows + row
+        }
+    }
+
+    private fun remove(id: String) {
+        unstagedText.remove(id)
+        val dir = directory(id)
+        // Remove the entry before its files so an interrupted cleanup cannot cause another send.
+        AtomicFile(File(dir, "entry.json")).delete()
+        dir.deleteRecursively()
+        visible.update { rows -> rows.filterNot { it.id == id } }
+    }
+
+    private fun directory(id: String) = File(root, id)
+
+    private fun read(id: String): Entry? = try {
+        val json = JSONObject(AtomicFile(File(directory(id), "entry.json")).readFully().toString(Charsets.UTF_8))
+        Entry(
+            id = id,
+            ownerUid = json.getString("ownerUid"),
+            chatId = json.getString("chatId"),
+            peer = json.optString("peer").ifEmpty { null },
+            text = json.getString("text"),
+            name = json.getString("name"),
+            mime = json.getString("mime"),
+            type = json.getString("type"),
+            size = json.getLong("size"),
+            width = json.getInt("width"),
+            height = json.getInt("height"),
+            payload = json.optString("payload").ifEmpty { null },
+            thumbnail = json.optString("thumbnail").ifEmpty { null },
+            path = json.optString("path").ifEmpty { null },
+            thumbPath = json.optString("thumbPath").ifEmpty { null },
+            error = json.optString("error").ifEmpty { null },
+            created = json.getLong("created"),
+            retryable = json.optBoolean("retryable", true),
+            committed = json.optBoolean("committed"),
+            batchId = json.optString("batchId").ifEmpty { null },
+            position = json.optInt("position"),
+            failedAttempts = json.optInt("failedAttempts"),
+        )
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun save(entry: Entry) {
+        val json = JSONObject()
+            .put("ownerUid", entry.ownerUid)
+            .put("chatId", entry.chatId)
+            .put("peer", entry.peer)
+            .put("text", entry.text)
+            .put("name", entry.name)
+            .put("mime", entry.mime)
+            .put("type", entry.type)
+            .put("size", entry.size)
+            .put("width", entry.width)
+            .put("height", entry.height)
+            .put("payload", entry.payload)
+            .put("thumbnail", entry.thumbnail)
+            .put("path", entry.path)
+            .put("thumbPath", entry.thumbPath)
+            .put("error", entry.error)
+            .put("created", entry.created)
+            .put("retryable", entry.retryable)
+            .put("committed", entry.committed)
+            .put("batchId", entry.batchId)
+            .put("position", entry.position)
+            .put("failedAttempts", entry.failedAttempts)
+        val file = AtomicFile(File(directory(entry.id), "entry.json"))
+        val output = file.startWrite()
+        try {
+            output.write(json.toString().toByteArray())
+            file.finishWrite(output)
+        } catch (e: Exception) {
+            file.failWrite(output)
+            throw e
+        }
+    }
+
+    private data class Entry(
+        val id: String,
+        val ownerUid: String,
+        val chatId: String,
+        val peer: String?,
+        val text: String,
+        val name: String,
+        val mime: String = "",
+        val type: String = "text",
+        val size: Long = 0,
+        val width: Int = 0,
+        val height: Int = 0,
+        val payload: String? = null,
+        val thumbnail: String? = null,
+        val path: String? = null,
+        val thumbPath: String? = null,
+        val error: String? = null,
+        val created: Long = System.currentTimeMillis(),
+        val retryable: Boolean = true,
+        val committed: Boolean = false,
+        val batchId: String? = null,
+        val position: Int = 0,
+        val failedAttempts: Int = 0,
+    )
 }
 
-class TooLargeException : Exception()
-
-object Media {
-    data class Prepared(val file: File, val name: String, val mime: String, val type: String,
-                        val width: Int = 0, val height: Int = 0, val thumb: File? = null)
-
-    fun describe(ctx: Context, uri: Uri, fallbackMime: String? = null): Attachment {
-        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-        var size = -1L
-        runCatching {
-            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    c.getString(0)?.let { name = it }
-                    if (!c.isNull(1)) size = c.getLong(1)
-                }
-            }
-        }
-        val mime = ctx.contentResolver.getType(uri) ?: fallbackMime ?: "application/octet-stream"
-        return Attachment(uri, name, mime, size)
-    }
-
-    suspend fun prepare(ctx: Context, a: Attachment): Prepared = withContext(Dispatchers.IO) {
-        val dir = File(ctx.cacheDir, "outgoing").apply { mkdirs() }
-        when {
-            a.isImage && a.mime != "image/gif" -> compressImage(ctx, a, dir)
-            a.isVideo -> {
-                val f = copy(ctx, a, dir)
-                videoInfo(f, dir, a)
-            }
-            else -> {
-                val f = copy(ctx, a, dir)
-                Prepared(f, a.name, a.mime, if (a.isImage) "image" else "file")
-            }
-        }
-    }
-
-    private fun copy(ctx: Context, a: Attachment, dir: File): File {
-        val out = File(dir, UUID.randomUUID().toString())
-        ctx.contentResolver.openInputStream(a.uri)!!.use { input ->
-            out.outputStream().use { output ->
-                val buf = ByteArray(64 * 1024)
-                var total = 0L
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    total += n
-                    if (total > MAX_FILE_BYTES) { out.delete(); throw TooLargeException() }
-                    output.write(buf, 0, n)
-                }
-            }
-        }
-        return out
-    }
-
-    /** Max 1920px on the long side, WebP 80%; only this compressed copy is uploaded and stored. */
-    private fun compressImage(ctx: Context, a: Attachment, dir: File): Prepared {
-        // Not decodable (heic on old phones, etc.) — send as is.
-        val bmp = decode(ctx, a.uri, 1920) ?: return Prepared(copy(ctx, a, dir), a.name, a.mime, "file")
-        val out = File(dir, UUID.randomUUID().toString())
-        out.outputStream().use { bmp.compress(WEBP, WEBP_QUALITY, it) }
-        val w = bmp.width; val h = bmp.height
-        bmp.recycle()
-        val name = a.name.substringBeforeLast('.', a.name) + ".webp"
-        return Prepared(out, name, "image/webp", "image", w, h)
-    }
-
-    /** Decodes an image upright (EXIF rotation applied) with the long side at most [maxSide]; null if undecodable. */
-    fun decode(ctx: Context, uri: Uri, maxSide: Int): Bitmap? {
-        val cr = ctx.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        // With inJustDecodeBounds decodeStream always returns null; only the filled-in bounds matter.
-        val stream = cr.openInputStream(uri) ?: return null
-        stream.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0) return null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
-        var bmp = cr.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
-        } ?: return null
-        val rotation = runCatching {
-            cr.openInputStream(uri)!!.use { ExifInterface(it).rotationDegrees }
-        }.getOrDefault(0)
-        val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height))
-        if (scale < 1f || rotation != 0) {
-            val m = Matrix().apply { postScale(scale, scale); postRotate(rotation.toFloat()) }
-            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-            if (rotated != bmp) bmp.recycle()
-            bmp = rotated
-        }
-        return bmp
-    }
-
-    const val WEBP_QUALITY = 80
-
-    /** Lossy WebP; before Android 11 the old WEBP format is lossy for quality < 100. */
-    @Suppress("DEPRECATION")
-    val WEBP: Bitmap.CompressFormat =
-        if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
-
-    private fun videoInfo(f: File, dir: File, a: Attachment): Prepared {
-        val r = MediaMetadataRetriever()
-        return try {
-            r.setDataSource(f.absolutePath)
-            var w = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            var h = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            val rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-            if (rot == 90 || rot == 270) { val t = w; w = h; h = t }
-            val thumb = r.getFrameAtTime(0)?.let { frame ->
-                val s = minOf(1f, 480f / maxOf(frame.width, frame.height))
-                val small = Bitmap.createScaledBitmap(frame, (frame.width * s).toInt(), (frame.height * s).toInt(), true)
-                File(dir, UUID.randomUUID().toString()).also { tf ->
-                    tf.outputStream().use { small.compress(WEBP, WEBP_QUALITY, it) }
-                }
-            }
-            Prepared(f, a.name, a.mime, "video", w, h, thumb)
-        } catch (e: Exception) {
-            Prepared(f, a.name, a.mime, "video")
-        } finally {
-            r.release()
-        }
+class OutgoingWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result {
+        val id = inputData.getString("id") ?: return Result.failure()
+        Outbox.initialize(applicationContext)
+        return Outbox.deliver(id)
     }
 }
