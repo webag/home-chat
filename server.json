@@ -1,3 +1,5 @@
 {
-  "server": "https://193-124-41-107.sslip.io"
+  "server": "https://193-124-41-107.sslip.io",
+  "api": "https://functions.yandexcloud.net/d4ef9cdic7qai75f6j6p",
+  "files": "https://home-chat-files-ac7a27.storage.yandexcloud.net"
 }

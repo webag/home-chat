@@ -36,7 +36,7 @@ data class FileRef(
     }
 
     companion object {
-        fun fileUrl(path: String) = "${ServerConfig.url}/f/$path"
+        fun fileUrl(path: String) = "${ServerConfig.files}/$path"
 
         fun from(m: Map<*, *>?): FileRef? = m?.let {
             FileRef(

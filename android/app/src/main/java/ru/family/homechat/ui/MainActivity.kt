@@ -39,7 +39,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) handleIntent(intent)
         setContent {
-            // File and avatar URLs are built from the server address; if server.json moved it, redraw with the new one.
+            // File and avatar URLs are built from the server addresses; if server.json changed them, redraw with the new ones.
             val server by ServerConfig.flow.collectAsState()
             HomeChatTheme { key(server) { Root(vm) } }
         }

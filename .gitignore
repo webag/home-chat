@@ -16,3 +16,5 @@ server/data/
 PIN-коды.txt
 /google-services.json
 .vscode
+cloud/storage.json
+__pycache__/

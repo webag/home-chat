@@ -4,39 +4,46 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSink
 import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 class ApiException(val code: Int, message: String) : IOException(message)
 
-/** Talks to our own server: member list, file upload/download, push trigger. */
+/** Talks to our cloud function: member list, uploads, avatars, push trigger. Files are read from the storage directly. */
 object Api {
+    private val JSON = "application/json".toMediaType()
+
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(5, TimeUnit.MINUTES)
         .readTimeout(5, TimeUnit.MINUTES)
         .build()
 
-    private suspend fun bearer(expectedUid: String? = null): String {
+    private suspend fun idToken(expectedUid: String? = null): String {
         val user = Repo.auth.currentUser ?: throw ApiException(401, "not signed in")
         if (expectedUid != null && user.uid != expectedUid) throw ApiException(401, "account changed")
-        return "Bearer " + user.getIdToken(false).await().token
+        return user.getIdToken(false).await().token ?: throw ApiException(401, "no token")
     }
 
+    // Not the Authorization header: Yandex Cloud removes it before the function sees the request.
+    private fun request(action: String, token: String? = null) = Request.Builder().url("${ServerConfig.api}?do=$action")
+        .apply { if (token != null) header("X-Firebase-Token", token) }
+
     suspend fun members(): List<Member> = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url("${ServerConfig.url}/members").build()
-        http.newCall(req).execute().use { r ->
+        http.newCall(request("members").build()).execute().use { r ->
             if (!r.isSuccessful) throw ApiException(r.code, "members: ${r.code}")
             val arr = JSONArray(r.body!!.string())
             (0 until arr.length()).map {
@@ -47,7 +54,10 @@ object Api {
         }
     }
 
-    /** Uploads a file and returns its server path (used in [FileRef.path]). */
+    /**
+     * Uploads a file and returns its path (used in [FileRef.path]). The function checks the file and answers
+     * with a signed form; the file itself goes straight to the storage, because functions can't take big bodies.
+     */
     suspend fun upload(
         file: File,
         name: String,
@@ -57,44 +67,54 @@ object Api {
         onProgress: (Float) -> Unit = {},
     ): String =
         withContext(Dispatchers.IO) {
-            val body = ProgressBody(file, mime.toMediaTypeOrNull(), onProgress)
-            val nameQuery = URLEncoder.encode(name, "UTF-8")
-            val thumbnailQuery = if (photoThumbnail) "&photo_thumbnail=true" else ""
-            val req = Request.Builder()
-                .url("${ServerConfig.url}/upload?name=$nameQuery$thumbnailQuery")
-                .header("Authorization", bearer(expectedUid))
-                .post(body)
-                .build()
-            http.newCall(req).execute().use { r ->
-                if (!r.isSuccessful) throw ApiException(r.code, "upload: ${r.code}")
-                JSONObject(r.body!!.string()).getString("path")
+            val ask = JSONObject()
+                .put("name", name)
+                .put("size", file.length())
+                .put("mime", mime)
+                .put("kind", if (photoThumbnail) "photo_thumbnail" else "file")
+            val form = http.newCall(request("upload", idToken(expectedUid)).post(ask.toString().toRequestBody(JSON)).build())
+                .execute().use { r ->
+                    if (!r.isSuccessful) throw ApiException(r.code, "upload: ${r.code}")
+                    JSONObject(r.body!!.string())
+                }
+
+            val fields = form.getJSONObject("fields")
+            val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            fields.keys().forEach { body.addFormDataPart(it, fields.getString(it)) }
+            // The storage ignores every field after the file, so it goes last.
+            body.addFormDataPart("file", "file", ProgressBody(file, mime.toMediaTypeOrNull(), onProgress))
+            http.newCall(Request.Builder().url(form.getString("url")).post(body.build()).build()).execute().use { r ->
+                if (!r.isSuccessful) throw storageError(r)
             }
+            form.getString("path")
         }
+
+    /** The storage answers 400 to everything; turn its error name into the codes [Outbox] knows. */
+    private fun storageError(r: Response): ApiException {
+        val error = r.body?.string().orEmpty()
+        val code = when {
+            "BucketMaxSizeExceeded" in error -> 507
+            "EntityTooLarge" in error -> 413
+            else -> r.code
+        }
+        return ApiException(code, "storage: ${r.code}")
+    }
 
     /** Uploads a square WebP; the server stores it and updates users/{uid}.avatar itself. */
     suspend fun setAvatar(file: File) = withContext(Dispatchers.IO) {
-        val req = Request.Builder()
-            .url("${ServerConfig.url}/avatar")
-            .header("Authorization", bearer())
-            .post(file.readBytes().toRequestBody("image/webp".toMediaTypeOrNull()))
-            .build()
+        val req = request("avatar", idToken()).post(file.readBytes().toRequestBody("image/webp".toMediaType())).build()
         http.newCall(req).execute().use { r -> if (!r.isSuccessful) throw ApiException(r.code, "avatar: ${r.code}") }
     }
 
     suspend fun deleteAvatar() = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url("${ServerConfig.url}/avatar").header("Authorization", bearer()).delete().build()
-        http.newCall(req).execute().use { r -> if (!r.isSuccessful) throw ApiException(r.code, "avatar: ${r.code}") }
+        http.newCall(request("avatar", idToken()).delete().build()).execute()
+            .use { r -> if (!r.isSuccessful) throw ApiException(r.code, "avatar: ${r.code}") }
     }
 
     /** Returns HTTP status code. */
     suspend fun notify(chatId: String, messageId: String): Int = withContext(Dispatchers.IO) {
         val json = JSONObject().put("chatId", chatId).put("messageId", messageId).toString()
-        val req = Request.Builder()
-            .url("${ServerConfig.url}/notify")
-            .header("Authorization", bearer())
-            .post(json.toRequestBody("application/json".toMediaTypeOrNull()))
-            .build()
-        http.newCall(req).execute().use { it.code }
+        http.newCall(request("notify", idToken()).post(json.toRequestBody(JSON)).build()).execute().use { it.code }
     }
 
     suspend fun download(url: String, dest: File) = withContext(Dispatchers.IO) {
